@@ -27,6 +27,7 @@ from werkzeug.serving import make_server
 
 import app as transfer
 import shell_integration
+import update_check
 from camsend_version import VERSION
 
 
@@ -206,6 +207,21 @@ WORDS_1_1_2 = {
 for _language, _words in WORDS_1_1_2.items():
     WORDS[_language].update(_words)
 
+WORDS_1_1_3 = {
+    "de": {"update_available": "Neue Version {version} verfügbar – herunterladen", "update_menu": "Nach Updates suchen",
+           "update_download": "CamSend {version} herunterladen", "settings_error": "Die Einstellung konnte nicht gespeichert werden"},
+    "en": {"update_available": "New version {version} available – download", "update_menu": "Check for updates",
+           "update_download": "Download CamSend {version}", "settings_error": "The setting could not be saved"},
+    "tr": {"update_available": "Yeni sürüm {version} mevcut – indir", "update_menu": "Güncellemeleri denetle",
+           "update_download": "CamSend {version} indir", "settings_error": "Ayar kaydedilemedi"},
+    "az": {"update_available": "Yeni versiya {version} mövcuddur – endir", "update_menu": "Yeniləmələri yoxla",
+           "update_download": "CamSend {version} endir", "settings_error": "Ayarı yadda saxlamaq mümkün olmadı"},
+    "ru": {"update_available": "Доступна новая версия {version} – скачать", "update_menu": "Проверять обновления",
+           "update_download": "Скачать CamSend {version}", "settings_error": "Не удалось сохранить настройку"},
+}
+for _language, _words in WORDS_1_1_3.items():
+    WORDS[_language].update(_words)
+
 LANGUAGE_NAMES = {"de": "Deutsch", "en": "English", "tr": "Türkçe", "az": "Azərbaycan", "ru": "Русский"}
 URL_PATTERN = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 HEADING_MAX_WIDTH = 385  # usable width inside the fixed 480 px window
@@ -213,6 +229,28 @@ HANDOFF_TIMEOUT_SECONDS = 2.0
 HANDOFF_RETRY_SECONDS = 6.0
 CLOSE_GRACE_MS = 1800  # longer than the phone's 1.5 s heartbeat interval
 TEXT_LIST_HEIGHT = 250  # message list in the text view; leaves room for input and buttons
+
+
+def settings_path() -> Path:
+    # Next to transfers/ and instance.key: %LOCALAPPDATA%\CamSend for installed builds.
+    return transfer.DATA_DIR / "settings.json"
+
+
+def load_settings() -> dict:
+    settings = {"update_check": True}
+    try:
+        stored = json.loads(settings_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return settings  # First start or unreadable file: use the defaults.
+    if isinstance(stored, dict) and isinstance(stored.get("update_check"), bool):
+        settings["update_check"] = stored["update_check"]
+    return settings
+
+
+def save_settings(settings: dict) -> None:
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(settings), encoding="utf-8")
 
 
 def system_language() -> str:
@@ -272,6 +310,11 @@ class CamSendWindow:
         self.last_progress: tuple[str | None, str] = (None, "")
         self.language = system_language()
         transfer.session_state["language"] = self.language
+        self.settings = load_settings()
+        self.update_info: tuple[str, str] | None = None
+        self.update_result: tuple[str, str] | None = None
+        self.update_hint = None
+        self.start_update_check()
         if shell_integration.is_supported():
             try:
                 shell_integration.refresh(sys.executable, self.tr("shell_send"))
@@ -399,6 +442,12 @@ class CamSendWindow:
         for code, name in LANGUAGE_NAMES.items():
             marker = "✓  " if code == self.language else "     "
             menu.add_command(label=marker + name, command=lambda value=name: self.change_language(value))
+        menu.add_separator()
+        marker = "✓  " if self.settings.get("update_check") else "     "
+        menu.add_command(label=marker + self.tr("update_menu"), command=self.toggle_update_check)
+        if self.update_info:
+            menu.add_command(label="⬆  " + self.tr("update_download").format(version=self.update_info[0]),
+                             command=self.open_update_page)
         if shell_integration.is_supported():
             menu.add_separator()
             marker = "✓  " if shell_integration.is_registered() else "     "
@@ -407,6 +456,47 @@ class CamSendWindow:
         x = anchor.winfo_rootx() + anchor.winfo_width() - 168
         y = anchor.winfo_rooty() + anchor.winfo_height() + 7
         menu.tk_popup(max(anchor.winfo_rootx(), x), y)
+
+    def start_update_check(self):
+        if not self.settings.get("update_check"):
+            return
+
+        def worker():
+            # Only store the result: Tk must not be touched from this thread;
+            # poll() picks it up and shows the notice.
+            self.update_result = update_check.fetch_newer_release()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def toggle_update_check(self):
+        self.settings["update_check"] = not self.settings.get("update_check", True)
+        try:
+            save_settings(self.settings)
+        except OSError as error:
+            messagebox.showerror("CamSend", f"{self.tr('settings_error')}:\n{error}", parent=self.root)
+        if self.settings["update_check"]:
+            self.start_update_check()
+        else:
+            self.update_info = self.update_result = None
+            if self.update_hint is not None and self.update_hint.winfo_exists():
+                self.update_hint.destroy()
+
+    def open_update_page(self):
+        if self.update_info and self.update_info[1].startswith(update_check.RELEASES_PAGE_PREFIX):
+            webbrowser.open(self.update_info[1])
+
+    def add_update_hint(self):
+        """Show the update notice in the QR and start views (they have room for it)."""
+        if not self.update_info or self.view not in {"qr", "start"}:
+            return
+        if self.update_hint is not None and self.update_hint.winfo_exists():
+            return
+        self.update_hint = tk.Label(
+            self.body, text="⬆  " + self.tr("update_available").format(version=self.update_info[0]),
+            bg=PANEL, fg=BLUE, cursor="hand2", font=("Segoe UI", 9, "bold", "underline"),
+        )
+        self.update_hint.pack(pady=(14, 0))
+        self.update_hint.bind("<Button-1>", lambda _event: self.open_update_page())
 
     def toggle_shell_entry(self):
         try:
@@ -467,6 +557,7 @@ class CamSendWindow:
             tk.Label(self.body, text=self.tr("network_error"), bg=PANEL, fg=MUTED,
                      wraplength=365, justify="center", font=("Segoe UI", 10)).pack(pady=(0, 20))
             self.button(self.tr("retry"), lambda: self.show_qr(False)).pack(fill="x", padx=62)
+            self.add_update_hint()
             return
         image = qrcode.make(self.connection_url).convert("RGB").resize((260, 260), Image.Resampling.NEAREST)
         self.qr_photo = ImageTk.PhotoImage(image)
@@ -478,6 +569,7 @@ class CamSendWindow:
                                   font=("Segoe UI", 9, "bold"))
         self.qr_status.pack(pady=(0, 12))
         self.button(self.tr("copy_link"), self.copy_link, True).pack(fill="x", padx=62)
+        self.add_update_hint()
 
     def copy_link(self):
         if not self.connection_url:
@@ -808,6 +900,7 @@ class CamSendWindow:
         tk.Label(self.body, text="↗", bg="#eaf2ff", fg=BLUE, width=4, height=2,
                  font=("Segoe UI", 34, "bold")).pack(pady=(62, 34))
         self.button(self.tr("new_connection"), lambda: self.show_qr(True)).pack(fill="x", pady=10)
+        self.add_update_hint()
 
     def render_history(self, history):
         signature = tuple((i["id"], i["status"], i["done"]) for i in history)
@@ -1042,6 +1135,9 @@ class CamSendWindow:
 
     def poll(self):
         self.drain_shell_files()
+        if self.update_result and self.update_info is None:
+            self.update_info = self.update_result
+            self.add_update_hint()
         now = time.time()
         with transfer.session_lock:
             state = dict(transfer.session_state)

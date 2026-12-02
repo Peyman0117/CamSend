@@ -36,7 +36,7 @@ class CamSendReleaseTests(unittest.TestCase):
         )
 
     def test_release_version_and_request_limit(self) -> None:
-        self.assertEqual(VERSION, "1.1.2")
+        self.assertEqual(VERSION, "1.1.3")
         self.assertEqual(app.MAX_FILE_BYTES, 2 * 1024 * 1024 * 1024)
         self.assertEqual(app.app.config["MAX_CONTENT_LENGTH"], app.MAX_FILE_BYTES)
 
@@ -560,6 +560,46 @@ class CamSendReleaseTests(unittest.TestCase):
         window.root.after.assert_not_called()
         window.server.shutdown.assert_called_once()
         window.root.destroy.assert_called_once()
+
+    # --- 1.1.3: update notice -----------------------------------------------------
+
+    def _github_reply(self, payload):
+        response = MagicMock()
+        response.read.return_value = payload if isinstance(payload, bytes) else __import__("json").dumps(payload).encode()
+        response.__enter__.return_value = response
+        return response
+
+    def test_update_check_reports_only_newer_stable_releases(self) -> None:
+        import update_check
+        page = "https://github.com/Peyman0117/CamSend/releases/tag/v1.2.0"
+        with patch("update_check.urllib.request.urlopen", return_value=self._github_reply({"tag_name": "v1.2.0", "html_url": page})):
+            self.assertEqual(update_check.fetch_newer_release("1.1.3"), ("1.2.0", page))
+            self.assertIsNone(update_check.fetch_newer_release("1.2.0"))
+            self.assertIsNone(update_check.fetch_newer_release("1.10.0"))  # numeric, not text comparison
+
+    def test_update_check_ignores_bad_answers_and_offline(self) -> None:
+        import update_check
+        bad = [
+            {"tag_name": "v9.9.9", "html_url": "https://evil.example/download.exe"},
+            {"tag_name": "latest", "html_url": "https://github.com/Peyman0117/CamSend/releases/tag/latest"},
+            ["not", "a", "dict"],
+            b"<html>rate limited</html>",
+        ]
+        for payload in bad:
+            with patch("update_check.urllib.request.urlopen", return_value=self._github_reply(payload)):
+                self.assertIsNone(update_check.fetch_newer_release("1.1.3"), payload)
+        with patch("update_check.urllib.request.urlopen", side_effect=OSError("offline")):
+            self.assertIsNone(update_check.fetch_newer_release("1.1.3"))
+        self.assertEqual(update_check.parse_version("v1.2.10"), (1, 2, 10))
+        self.assertIsNone(update_check.parse_version("1.2"))
+
+    def test_update_setting_defaults_on_and_persists(self) -> None:
+        with patch.object(app, "DATA_DIR", Path(self.temp_directory.name)):
+            self.assertEqual(windows_app.load_settings(), {"update_check": True})
+            windows_app.save_settings({"update_check": False})
+            self.assertEqual(windows_app.load_settings(), {"update_check": False})
+            windows_app.settings_path().write_text("{kaputt", encoding="utf-8")
+            self.assertEqual(windows_app.load_settings(), {"update_check": True})
 
 
 if __name__ == "__main__":

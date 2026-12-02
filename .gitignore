@@ -8,3 +8,4 @@ transfers/*
 !transfers/.gitkeep
 Extern/
 instance.key
+settings.json
