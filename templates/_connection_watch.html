@@ -1,0 +1,61 @@
+{# Connection watcher shared by waiting.html and phone.html. Included at the top of
+   <body> so every page script (including _text_card.html) can ask it whether to
+   keep polling. #}
+<div class="connection-banner" id="connection-banner" role="status" hidden>
+  <strong>{{ t.conn_lost_title }}</strong>
+  <span>{{ t.conn_lost_hint }}</span>
+</div>
+<script>
+  // The phone page cannot be told when the PC app closes or creates a new QR code;
+  // it only notices through its own polling. Before this watcher every failed poll
+  // was swallowed, so a dead page kept showing "connected" forever and looked
+  // exactly like the new page after re-scanning.
+  window.camsendConnection = (() => {
+    const banner = document.getElementById('connection-banner');
+    const invalidTitle = {{ t.conn_invalid_title|tojson }};
+    const invalidHint = {{ t.conn_invalid_hint|tojson }};
+    // About 4.5 s at the 1.5 s heartbeat: short Wi-Fi hiccups stay silent.
+    const LOST_AFTER_FAILURES = 3;
+    let failures = 0;
+    let stopped = false;
+
+    function showInvalid() {
+      const main = document.createElement('main');
+      main.className = 'card desktop';
+      const eyebrow = document.createElement('p'); eyebrow.className = 'eyebrow'; eyebrow.textContent = 'CamSend';
+      const title = document.createElement('h1'); title.textContent = invalidTitle;
+      const hint = document.createElement('p'); hint.className = 'hint'; hint.textContent = invalidHint;
+      main.append(eyebrow, title, hint);
+      document.body.replaceChildren(main);
+    }
+
+    return {
+      get stopped() { return stopped; },
+      // status: HTTP status of a heartbeat, or 0 for a network error.
+      // Returns false once the page must stop polling.
+      report(status) {
+        if (stopped) return false;
+        if (status === 403) {
+          // The token is no longer valid (CamSend restarted, new QR code) or another
+          // browser took over this session: this tab can never work again.
+          stopped = true;
+          showInvalid();
+          return false;
+        }
+        if (status >= 200 && status < 300) {
+          failures = 0;
+          banner.hidden = true;
+          return true;
+        }
+        failures += 1;
+        if (failures >= LOST_AFTER_FAILURES) banner.hidden = false;
+        return true;
+      },
+      // Called when the page itself shows a final state (session ended).
+      stop() {
+        stopped = true;
+        banner.hidden = true;
+      },
+    };
+  })();
+</script>

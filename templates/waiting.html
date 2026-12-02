@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body class="phone-page">
+  {% include "_connection_watch.html" %}
   <main class="app-shell phone-shell waiting-shell">
     <header class="app-header">
       <div class="brand-mark">
@@ -25,6 +26,7 @@
       <div class="waiting-indicator"><span></span>{{ t.auto }}</div>
     </section>
     {% include "_text_card.html" %}
+    {% include "_device_name.html" %}
     <footer class="security-line"><span>✓</span> {{ t.local_connection }}</footer>
   </main>
   <script>
@@ -33,18 +35,24 @@
     const endedTitle = {{ t.session_ended|tojson }};
     const endedHint = {{ t.session_ended_hint|tojson }};
     async function checkMode() {
+      let status = 0;  // stays 0 when the PC is unreachable (app closed, Wi-Fi gone)
       try {
         const heartbeat = await fetch({{ url_for('heartbeat', token=token)|tojson }}, {method: 'POST'});
-        if (heartbeat.status === 410) {
+        status = heartbeat.status;
+        if (status === 410) {
+          camsendConnection.stop();
           document.body.innerHTML = `<main class="card desktop"><p class="eyebrow">CamSend</p><h1>${endedTitle}</h1><p class="hint">${endedHint}</p></main>`;
           return;
         }
-        const response = await fetch(statusUrl, {cache: 'no-store'});
-        const state = await response.json();
-        if (state.ended) return;
-        if (state.language !== initialLanguage) { location.reload(); return; }
-        if (state.mode) location.reload();
+        if (heartbeat.ok) {
+          const response = await fetch(statusUrl, {cache: 'no-store'});
+          const state = await response.json();
+          if (state.ended) return;
+          if (state.language !== initialLanguage) { location.reload(); return; }
+          if (state.mode) { location.reload(); return; }
+        }
       } catch (_) {}
+      if (!camsendConnection.report(status)) return;
       setTimeout(checkMode, 800);
     }
     checkMode();

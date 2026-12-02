@@ -92,7 +92,7 @@
     }
 
     async function refresh() {
-      if (stopped) return;
+      if (stopped || window.camsendConnection?.stopped) return;
       try {
         const response = await fetch(textsUrl, {cache: 'no-store'});
         if (response.status === 410 || response.status === 403) { stopped = true; return; }

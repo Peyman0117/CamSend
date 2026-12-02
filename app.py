@@ -42,6 +42,7 @@ HEARTBEAT_TIMEOUT_SECONDS = 20
 MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024
 DEVICE_COOKIE = "camsend_device"
 MAX_TEXT_CHARS = 10_000
+MAX_DEVICE_NAME_CHARS = 40
 MAX_TEXT_MESSAGES = 50
 # JSON requests (texts, local hand-off) are tiny; refusing large bodies early keeps a
 # paired browser from making the server buffer up to MAX_FILE_BYTES in memory.
@@ -204,6 +205,63 @@ MOBILE_TEXT_SHARING = {
 for language_code, sharing_text in MOBILE_TEXT_SHARING.items():
     MOBILE_TEXT[language_code].update(sharing_text)
 
+# Shown by templates/_connection_watch.html when the phone loses the PC.
+MOBILE_TEXT_CONNECTION = {
+    "de": {
+        "conn_lost_title": "Verbindung zum PC unterbrochen",
+        "conn_lost_hint": "Ist CamSend am PC geöffnet und sind beide Geräte im selben WLAN? Die Seite verbindet sich automatisch wieder.",
+        "conn_invalid_title": "Diese Verbindung ist nicht mehr aktiv",
+        "conn_invalid_hint": "CamSend wurde am PC neu gestartet oder ein neuer QR-Code erstellt. Schließe diese Seite und scanne den aktuellen QR-Code.",
+    },
+    "en": {
+        "conn_lost_title": "Connection to the PC lost",
+        "conn_lost_hint": "Is CamSend open on the PC and are both devices on the same Wi-Fi? The page reconnects automatically.",
+        "conn_invalid_title": "This connection is no longer active",
+        "conn_invalid_hint": "CamSend was restarted on the PC or a new QR code was created. Close this page and scan the current QR code.",
+    },
+    "tr": {
+        "conn_lost_title": "Bilgisayarla bağlantı kesildi",
+        "conn_lost_hint": "CamSend bilgisayarda açık mı ve iki cihaz aynı Wi-Fi ağında mı? Sayfa otomatik olarak yeniden bağlanır.",
+        "conn_invalid_title": "Bu bağlantı artık etkin değil",
+        "conn_invalid_hint": "CamSend bilgisayarda yeniden başlatıldı veya yeni bir QR kodu oluşturuldu. Bu sayfayı kapatın ve güncel QR kodunu tarayın.",
+    },
+    "az": {
+        "conn_lost_title": "Kompüterlə bağlantı kəsildi",
+        "conn_lost_hint": "CamSend kompüterdə açıqdır və hər iki cihaz eyni Wi-Fi şəbəkəsindədir? Səhifə avtomatik yenidən qoşulacaq.",
+        "conn_invalid_title": "Bu bağlantı artıq aktiv deyil",
+        "conn_invalid_hint": "CamSend kompüterdə yenidən başladıldı və ya yeni QR kod yaradıldı. Bu səhifəni bağlayın və cari QR kodu skan edin.",
+    },
+    "ru": {
+        "conn_lost_title": "Связь с компьютером прервана",
+        "conn_lost_hint": "Открыт ли CamSend на компьютере и находятся ли оба устройства в одной сети Wi-Fi? Страница переподключится автоматически.",
+        "conn_invalid_title": "Это подключение больше не активно",
+        "conn_invalid_hint": "CamSend был перезапущен на компьютере или создан новый QR-код. Закройте эту страницу и отсканируйте текущий QR-код.",
+    },
+}
+for language_code, connection_text in MOBILE_TEXT_CONNECTION.items():
+    MOBILE_TEXT[language_code].update(connection_text)
+
+# templates/_device_name.html
+MOBILE_TEXT_DEVICE = {
+    "de": {"device_summary": "Gerätename", "device_name_label": "Name dieses Geräts", "device_placeholder": "z. B. Peymans iPhone",
+           "device_save": "Speichern", "device_saved": "Gespeichert – der Name wird am PC angezeigt.",
+           "device_hint": "Wird am PC angezeigt und nur in diesem Browser gespeichert."},
+    "en": {"device_summary": "Device name", "device_name_label": "Name of this device", "device_placeholder": "e.g. Alex's iPhone",
+           "device_save": "Save", "device_saved": "Saved – the name is shown on the PC.",
+           "device_hint": "Shown on the PC and stored only in this browser."},
+    "tr": {"device_summary": "Cihaz adı", "device_name_label": "Bu cihazın adı", "device_placeholder": "örn. Ayşe'nin iPhone'u",
+           "device_save": "Kaydet", "device_saved": "Kaydedildi – ad bilgisayarda gösterilir.",
+           "device_hint": "Bilgisayarda gösterilir ve yalnızca bu tarayıcıda saklanır."},
+    "az": {"device_summary": "Cihazın adı", "device_name_label": "Bu cihazın adı", "device_placeholder": "məs. Elnurun iPhone-u",
+           "device_save": "Yadda saxla", "device_saved": "Yadda saxlanıldı – ad kompüterdə göstərilir.",
+           "device_hint": "Kompüterdə göstərilir və yalnız bu brauzerdə saxlanılır."},
+    "ru": {"device_summary": "Имя устройства", "device_name_label": "Имя этого устройства", "device_placeholder": "напр. iPhone Анны",
+           "device_save": "Сохранить", "device_saved": "Сохранено – имя показывается на компьютере.",
+           "device_hint": "Показывается на компьютере и хранится только в этом браузере."},
+}
+for language_code, device_text in MOBILE_TEXT_DEVICE.items():
+    MOBILE_TEXT[language_code].update(device_text)
+
 # Files handed over by a second CamSend process (Explorer "Send with CamSend").
 # The HTTP handler only enqueues; the Tk main thread drains the queue in poll(),
 # because Tk must not be touched from the server thread.
@@ -216,6 +274,7 @@ session_lock = threading.Lock()
 session_state = {
     "connected": False, "last_seen": 0.0, "mode": None, "device": None,
     "device_ip": None, "device_key": None, "paired": False,
+    "device_label": "", "device_name": "",
     "receive_dir": str(TRANSFER_DIR),
     "language": "de",
     "ended": False, "offered_files": [], "history": [], "messages": [],
@@ -232,6 +291,7 @@ def new_session() -> str:
         session_state = {
             "connected": False, "last_seen": 0.0, "mode": None, "device": None,
             "device_ip": None, "device_key": None, "paired": False,
+            "device_label": "", "device_name": "",
             "receive_dir": str(TRANSFER_DIR),
             "language": "de",
             "ended": False, "offered_files": [], "history": [], "messages": [],
@@ -401,6 +461,35 @@ def add_message(sender: str, text: str) -> dict:
     return item
 
 
+def describe_device(user_agent: str) -> str:
+    """Short device label such as "iPhone · Safari" from the browser's User-Agent.
+
+    Browsers do not reveal the name the owner gave the phone (privacy); the
+    phone page lets the user set one instead (/api/device). iPadOS Safari
+    pretends to be a Mac, which the page corrects via the touch_mac flag.
+    """
+    ua = user_agent or ""
+    platform = next((name for marker, name in (
+        ("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"),
+        ("Windows", "Windows"), ("Macintosh", "Mac"), ("Linux", "Linux"),
+    ) if marker in ua), "")
+    # Order matters: most browsers also contain "Chrome" and/or "Safari".
+    browser = next((name for marker, name in (
+        ("EdgA/", "Edge"), ("EdgiOS/", "Edge"), ("Edg/", "Edge"), ("SamsungBrowser/", "Samsung Internet"),
+        ("FxiOS/", "Firefox"), ("Firefox/", "Firefox"), ("OPR/", "Opera"), ("OPiOS/", "Opera"),
+        ("CriOS/", "Chrome"), ("Chrome/", "Chrome"), ("Safari/", "Safari"),
+    ) if marker in ua), "")
+    return " · ".join(part for part in (platform, browser) if part)
+
+
+def clean_device_name(value) -> str:
+    """User-chosen device name: plain text, one line, at most MAX_DEVICE_NAME_CHARS."""
+    if not isinstance(value, str):
+        return ""
+    name = "".join(character for character in value if unicodedata.category(character)[0] != "C")
+    return " ".join(name.split())[:MAX_DEVICE_NAME_CHARS]
+
+
 def enable_local_handoff() -> None:
     """Accept files from a second CamSend process started via Explorer.
 
@@ -508,10 +597,13 @@ def connect(token: str):
         if not known_device:
             # A new key also locks out a previously paired browser on the same address.
             session_state["device_key"] = secrets.token_urlsafe(24)
+            # The name belongs to the browser that set it; the new one reports its own.
+            session_state["device_name"] = ""
         device_key = session_state["device_key"]
         touch_session()
         session_state["device_ip"] = request.remote_addr
         session_state["device"] = request.headers.get("User-Agent", "Smartphone")[:160]
+        session_state["device_label"] = describe_device(session_state["device"])
         session_state["paired"] = True
         mode = session_state["mode"]
         language = session_state["language"]
@@ -710,6 +802,20 @@ def send_text(token: str):
         item = add_message("phone", text)
         touch_session()
     return {"ok": True, "message": dict(item)}
+
+
+@app.post("/api/device/<token>")
+def report_device(token: str):
+    """The phone reports its user-chosen name (stored in its browser) after loading."""
+    require_session(token)
+    if (request.content_length or 0) > MAX_JSON_BYTES:
+        return {"ok": False}, 413
+    payload = request.get_json(silent=True) or {}
+    with session_lock:
+        session_state["device_name"] = clean_device_name(payload.get("name"))
+        if payload.get("touch_mac") is True and session_state["device_label"].startswith("Mac"):
+            session_state["device_label"] = "iPad" + session_state["device_label"][3:]
+        return {"ok": True, "name": session_state["device_name"], "label": session_state["device_label"]}
 
 
 @app.post("/local/offer")

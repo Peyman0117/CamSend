@@ -36,7 +36,7 @@ class CamSendReleaseTests(unittest.TestCase):
         )
 
     def test_release_version_and_request_limit(self) -> None:
-        self.assertEqual(VERSION, "1.1.1")
+        self.assertEqual(VERSION, "1.1.2")
         self.assertEqual(app.MAX_FILE_BYTES, 2 * 1024 * 1024 * 1024)
         self.assertEqual(app.app.config["MAX_CONTENT_LENGTH"], app.MAX_FILE_BYTES)
 
@@ -403,6 +403,163 @@ class CamSendReleaseTests(unittest.TestCase):
             self.assertEqual(windows_app.CamSendWindow._heading_font("Kurz")[1], 24)
         finally:
             root.destroy()
+
+    # --- 1.1.2: stale phone pages after closing the PC app / creating a new QR code ---
+
+    def test_stale_phone_page_gets_403_and_ended_session_gets_410(self) -> None:
+        # _connection_watch.html relies on exactly these answers.
+        self.assertEqual(self.connect().status_code, 200)
+        old = self.token
+        app.new_session()
+        self.assertEqual(self.client.post(f"/api/heartbeat/{old}").status_code, 403)
+
+        self.token = app.session_token
+        self.assertEqual(self.connect().status_code, 200)
+        self.assertEqual(self.client.post(f"/api/heartbeat/{self.token}").status_code, 200)
+        app.session_state["ended"] = True
+        self.assertEqual(self.client.post(f"/api/heartbeat/{self.token}").status_code, 410)
+
+    def test_phone_pages_load_connection_watch_before_their_scripts(self) -> None:
+        waiting = self.connect().data.decode("utf-8")
+        app.session_state["mode"] = "receive"
+        phone = self.connect().data.decode("utf-8")
+        for page in (waiting, phone):
+            self.assertIn('id="connection-banner"', page)
+            self.assertLess(page.index("window.camsendConnection"), page.index('id="text-form"'))
+            self.assertIn(app.MOBILE_TEXT["de"]["conn_invalid_title"], page)
+        self.assertIn("camsendConnection.report(0)", phone)
+        self.assertIn("camsendConnection.report(status)", waiting)
+
+    def _closable_window(self):
+        window = windows_app.CamSendWindow.__new__(windows_app.CamSendWindow)
+        window.root = Mock()
+        window.server = Mock()
+        return window
+
+    def test_closing_with_paired_phone_ends_session_before_server_stops(self) -> None:
+        self.assertEqual(self.connect().status_code, 200)
+        window = self._closable_window()
+        with patch.object(app, "disable_local_handoff"):
+            window.close()
+        self.assertTrue(app.session_state["ended"])
+        window.root.withdraw.assert_called_once()
+        window.server.shutdown.assert_not_called()
+        window.root.after.assert_called_once_with(windows_app.CLOSE_GRACE_MS, window._shutdown)
+        # Meanwhile the phone's heartbeat learns that the session ended.
+        self.assertEqual(self.client.post(f"/api/heartbeat/{self.token}").status_code, 410)
+        window._shutdown()
+        window.server.shutdown.assert_called_once()
+        window.root.destroy.assert_called_once()
+
+    def _text_window_stub(self, view):
+        window = windows_app.CamSendWindow.__new__(windows_app.CamSendWindow)
+        window.language = "de"
+        window.root = Mock()
+        window.view = view
+        window.unread_texts = 0
+        window.text_buttons = []
+        window.seen_message_ids = set()
+        window.render_texts = Mock()
+        window.show_texts = Mock()
+        return window
+
+    def test_text_from_phone_only_marks_unread_instead_of_opening(self) -> None:
+        window = self._text_window_stub("progress")
+        with app.session_lock:
+            app.add_message("phone", "https://camsend.app")
+            app.add_message("pc", "eigene Nachricht")
+        window.check_texts([dict(item) for item in app.session_state["messages"]])
+        window.show_texts.assert_not_called()
+        self.assertEqual(window.view, "progress")
+        self.assertEqual(window.unread_texts, 1)
+        window.root.title.assert_called_with(f"CamSend {VERSION} – 1 neu")
+        self.assertEqual(window.text_button_label(compact=True), "Text & Links (1)")
+        # Seen once, a message is not counted again on the next poll.
+        window.check_texts([dict(item) for item in app.session_state["messages"]])
+        self.assertEqual(window.unread_texts, 1)
+
+    # --- 1.1.2: device name -------------------------------------------------------
+
+    def test_device_label_from_user_agent(self) -> None:
+        cases = {
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1": "iPhone · Safari",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0 Mobile/15E148 Safari/604.1": "iPhone · Chrome",
+            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36": "Android · Chrome",
+            "Mozilla/5.0 (Linux; Android 14; SM-S911B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/26.0 Chrome/122.0 Mobile Safari/537.36": "Android · Samsung Internet",
+            "Mozilla/5.0 (Android 14; Mobile; rv:132.0) Gecko/132.0 Firefox/132.0": "Android · Firefox",
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36 EdgA/131.0": "Android · Edge",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15": "Mac · Safari",
+            "": "",
+        }
+        for user_agent, label in cases.items():
+            self.assertEqual(app.describe_device(user_agent), label, user_agent)
+
+    def test_phone_reports_cleaned_name_and_ipad_correction(self) -> None:
+        ipad_ua = {"HTTP_USER_AGENT": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15"}
+        self.assertEqual(self.client.get(f"/connect/{self.token}", environ_overrides={"REMOTE_ADDR": "192.168.10.20", **ipad_ua}).status_code, 200)
+        url = f"/api/device/{self.token}"
+        reply = self.client.post(url, json={"name": "  Peymans\n iPad​ " + "x" * 80, "touch_mac": True})
+        self.assertEqual(reply.status_code, 200)
+        self.assertEqual(reply.json["label"], "iPad · Safari")
+        self.assertTrue(reply.json["name"].startswith("Peymans iPad"))
+        self.assertEqual(len(reply.json["name"]), app.MAX_DEVICE_NAME_CHARS)
+        self.assertNotIn("\n", app.session_state["device_name"])
+        # touch_mac only corrects a "Mac" label; it cannot rename other devices.
+        self.assertEqual(self.client.post(url, json={"name": 5}).json["name"], "")
+        self.assertEqual(app.app.test_client().post(url, json={"name": "fremd"}).status_code, 403)
+        # The PC API for the phone page does not expose the device fields.
+        self.assertNotIn("device_name", self.client.get(f"/api/session/{self.token}").json)
+
+    def test_new_browser_does_not_inherit_previous_name(self) -> None:
+        self.assertEqual(self.connect().status_code, 200)
+        self.client.post(f"/api/device/{self.token}", json={"name": "Altes Handy"})
+        other_browser = app.app.test_client()
+        self.assertEqual(self.connect(client=other_browser).status_code, 200)
+        self.assertEqual(app.session_state["device_name"], "")
+
+    def test_windows_shows_name_and_label(self) -> None:
+        window = self._text_window_stub("connected")
+        app.session_state["device_label"] = "iPhone · Safari"
+        self.assertEqual(window.device_text(), "Gerät: iPhone · Safari")
+        app.session_state["device_name"] = "Peymans iPhone"
+        self.assertEqual(window.device_text(), "Gerät: Peymans iPhone (iPhone · Safari)")
+        app.session_state["device_label"] = ""
+        app.session_state["device_name"] = ""
+        self.assertEqual(window.device_text(), "Gerät: Smartphone")
+
+    def test_text_from_phone_is_rendered_when_text_view_is_open(self) -> None:
+        window = self._text_window_stub("texts")
+        with app.session_lock:
+            app.add_message("phone", "hallo")
+        window.check_texts([dict(item) for item in app.session_state["messages"]])
+        window.render_texts.assert_called_once()
+        self.assertEqual(window.unread_texts, 0)
+
+    def test_back_from_text_view_restores_previous_view(self) -> None:
+        window = self._text_window_stub("texts")
+        window.show_progress = Mock()
+        window.show_connected = Mock()
+        app.session_state["mode"] = "receive"
+        window.view_before_texts = "progress"
+        window.last_progress = ("receive", "Speicherort: C:\\Bilder")
+        window.leave_texts()
+        window.show_progress.assert_called_once_with("Empfangen vom Smartphone", "Speicherort: C:\\Bilder")
+        # Direction changed on the phone meanwhile: the old subtext no longer fits.
+        window.show_progress.reset_mock()
+        app.session_state["mode"] = "send"
+        window.leave_texts()
+        window.show_progress.assert_called_once_with("Senden an Smartphone", "")
+        window.view_before_texts = "connected"
+        window.leave_texts()
+        window.show_connected.assert_called_once()
+
+    def test_closing_without_phone_stops_immediately(self) -> None:
+        window = self._closable_window()
+        with patch.object(app, "disable_local_handoff"):
+            window.close()
+        window.root.after.assert_not_called()
+        window.server.shutdown.assert_called_once()
+        window.root.destroy.assert_called_once()
 
 
 if __name__ == "__main__":

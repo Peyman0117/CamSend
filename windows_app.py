@@ -39,6 +39,7 @@ BLUE_DARK = "#0752d4"
 SOFT = "#f5f9fd"
 BORDER = "#dbe6f1"
 GREEN = "#0a9b70"
+GREEN_DARK = "#087a58"
 
 WORDS = {
     "de": {
@@ -195,11 +196,23 @@ WORDS_1_1 = {
 for _language, _words in WORDS_1_1.items():
     WORDS[_language].update(_words)
 
+WORDS_1_1_2 = {
+    "de": {"back": "Zurück", "text_unread": "{count} neu", "device_line": "Gerät: {device}", "device_unknown": "Smartphone"},
+    "en": {"back": "Back", "text_unread": "{count} new", "device_line": "Device: {device}", "device_unknown": "Smartphone"},
+    "tr": {"back": "Geri", "text_unread": "{count} yeni", "device_line": "Cihaz: {device}", "device_unknown": "Akıllı telefon"},
+    "az": {"back": "Geri", "text_unread": "{count} yeni", "device_line": "Cihaz: {device}", "device_unknown": "Smartfon"},
+    "ru": {"back": "Назад", "text_unread": "новых: {count}", "device_line": "Устройство: {device}", "device_unknown": "Смартфон"},
+}
+for _language, _words in WORDS_1_1_2.items():
+    WORDS[_language].update(_words)
+
 LANGUAGE_NAMES = {"de": "Deutsch", "en": "English", "tr": "Türkçe", "az": "Azərbaycan", "ru": "Русский"}
 URL_PATTERN = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 HEADING_MAX_WIDTH = 385  # usable width inside the fixed 480 px window
 HANDOFF_TIMEOUT_SECONDS = 2.0
 HANDOFF_RETRY_SECONDS = 6.0
+CLOSE_GRACE_MS = 1800  # longer than the phone's 1.5 s heartbeat interval
+TEXT_LIST_HEIGHT = 250  # message list in the text view; leaves room for input and buttons
 
 
 def system_language() -> str:
@@ -251,9 +264,12 @@ class CamSendWindow:
         transfer.enable_local_handoff()
         self.qr_photo = None
         self.connection_url = None
-        self.text_window = None
         self.text_signature = None
         self.seen_message_ids: set[str] = set()
+        self.unread_texts = 0
+        self.text_buttons: list[tuple[tk.Button, bool]] = []
+        self.view_before_texts = "connected"
+        self.last_progress: tuple[str | None, str] = (None, "")
         self.language = system_language()
         transfer.session_state["language"] = self.language
         if shell_integration.is_supported():
@@ -269,8 +285,10 @@ class CamSendWindow:
         self.current_progress = 0.0
         self.display_progress = 0.0
         self.transfer_art_photo = None
+        # highlightcolor too: otherwise the border turns black whenever a widget
+        # inside (the text input) has keyboard focus.
         self.body = tk.Frame(root, bg=PANEL, padx=30, pady=24,
-                             highlightbackground=BORDER, highlightthickness=1)
+                             highlightbackground=BORDER, highlightcolor=BORDER, highlightthickness=1)
         self.body.pack(fill="both", expand=True, padx=16, pady=16)
         self.show_qr(False)
         if initial_paths:
@@ -321,6 +339,7 @@ class CamSendWindow:
     def clear(self):
         for child in self.body.winfo_children():
             child.destroy()
+        self.text_buttons = []
 
     def title(self, heading, subtext=""):
         header = tk.Frame(self.body, bg=PANEL)
@@ -407,11 +426,9 @@ class CamSendWindow:
                 shell_integration.register(sys.executable, self.tr("shell_send"))
             except OSError:
                 pass  # Keeps the old label; the entry itself still works.
-        if self.text_window is not None and self.text_window.winfo_exists():
-            self.text_window.destroy()
-            self.text_window = None
-            self.open_texts()
-        if self.view == "qr": self.show_qr(False)
+        self.refresh_text_badges()
+        if self.view == "texts": self.show_texts()
+        elif self.view == "qr": self.show_qr(False)
         elif self.view == "connected": self.show_connected()
         elif self.view == "disconnected": self.show_disconnected()
         elif self.view == "start": self.show_start()
@@ -434,6 +451,9 @@ class CamSendWindow:
             transfer.new_session()
             with transfer.session_lock:
                 transfer.session_state["language"] = self.language
+            # Unread texts belonged to the old session and are gone with it.
+            self.unread_texts = 0
+            self.refresh_text_badges()
         self.view = "qr"
         self.was_connected = False
         self.clear()
@@ -471,12 +491,26 @@ class CamSendWindow:
         self.view = "connected"
         self.clear()
         self.title(self.tr("connected"), self.tr("question"))
+        self.device_var = tk.StringVar(value=self.device_text())
+        tk.Label(self.body, textvariable=self.device_var, bg=PANEL, fg=TEXT, anchor="w", justify="left",
+                 wraplength=385, font=("Segoe UI", 10, "bold")).pack(fill="x", pady=(8, 0))
+        # Smaller top margin than before so the extra device line fits the fixed window.
         tk.Label(self.body, text="✓", bg="#e9faf3", fg=GREEN, width=4, height=2,
-                 font=("Segoe UI", 34, "bold")).pack(pady=(32, 22))
+                 font=("Segoe UI", 34, "bold")).pack(pady=(18, 18))
         self.button(self.tr("receive"), self.receive).pack(fill="x", pady=7)
         self.button(self.tr("send"), self.send).pack(fill="x", pady=7)
-        self.button(self.tr("text_button"), self.open_texts, True).pack(fill="x", pady=7)
+        self.text_view_button(self.body).pack(fill="x", pady=7)
         self.button(self.tr("other"), lambda: self.show_qr(True), True).pack(fill="x", pady=(24, 7))
+
+    def device_text(self):
+        with transfer.session_lock:
+            name = transfer.session_state.get("device_name", "")
+            label = transfer.session_state.get("device_label", "")
+        if name and label:
+            device = f"{name} ({label})"
+        else:
+            device = name or label or self.tr("device_unknown")
+        return self.tr("device_line").format(device=device)
 
     def receive(self):
         destination = filedialog.askdirectory(parent=self.root, title=self.tr("destination"))
@@ -539,7 +573,7 @@ class CamSendWindow:
         except OSError as error:
             messagebox.showerror("CamSend", f"{self.tr('offer_error')}:\n{error}", parent=self.root)
             return
-        if self.view in {"connected", "progress"}:
+        if self.view in {"connected", "progress", "texts"}:
             self.show_progress(self.tr("sending"), f"{count} {self.tr('ready')}")
         # In the QR view the files wait in send mode; poll() opens the send view as
         # soon as a phone connects, and the phone page opens directly in that mode.
@@ -554,6 +588,7 @@ class CamSendWindow:
         self.percent = tk.StringVar(value="0 %")
         mode = transfer.session_state.get("mode")
         self.current_mode = mode
+        self.last_progress = (mode, subtext)
         initial_status = self.tr("status_accept") if mode == "send" else self.tr("status_waiting")
         self.filename = tk.StringVar(value=initial_status)
         tk.Label(self.body, textvariable=self.filename, bg=PANEL, fg=TEXT,
@@ -606,9 +641,7 @@ class CamSendWindow:
                       bg=BLUE, activebackground=BLUE_DARK, fg="#ffffff", activeforeground="#ffffff",
                       relief="flat", bd=0, padx=10, pady=10,
                       font=("Segoe UI", 9, "bold")).pack(side="left", expand=True, fill="x", padx=(0, 4))
-        tk.Button(actions, text=self.tr("text_title"), command=self.open_texts, bg="#edf3f8", fg="#385069",
-                  activebackground="#e2ebf3", activeforeground="#385069", relief="flat", bd=0,
-                  padx=10, pady=10, font=("Segoe UI", 9, "bold")).pack(side="left", expand=True, fill="x", padx=4 if mode == "send" else (0, 4))
+        self.text_view_button(actions, compact=True).pack(side="left", expand=True, fill="x", padx=4 if mode == "send" else (0, 4))
         tk.Button(actions, text=self.tr("end"), command=self.end_session, bg="#edf3f8", fg="#385069",
                   activebackground="#e2ebf3", activeforeground="#385069", relief="flat", bd=0,
                   padx=10, pady=10, font=("Segoe UI", 9, "bold")).pack(side="left", expand=True, fill="x", padx=(4, 0))
@@ -807,30 +840,22 @@ class CamSendWindow:
             self.history_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
         return "break"
 
-    def open_texts(self):
-        if self.text_window is not None and self.text_window.winfo_exists():
-            self.text_window.deiconify()
-            self.text_window.lift()
-            self.text_input.focus_set()
-            return
-        window = tk.Toplevel(self.root)
-        self.text_window = window
+    def show_texts(self):
+        """Text & links as a view of the main window (no separate window)."""
+        if self.view != "texts":
+            self.view_before_texts = self.view
+        self.view = "texts"
         self.text_signature = None
-        window.title(f"CamSend – {self.tr('text_title')}")
-        window.geometry("440x560")
-        window.minsize(380, 460)
-        window.configure(bg=BG)
-        if self.icon_photo:
-            window.iconphoto(False, self.icon_photo)
-        body = tk.Frame(window, bg=PANEL, padx=20, pady=18, highlightbackground=BORDER, highlightthickness=1)
-        body.pack(fill="both", expand=True, padx=12, pady=12)
-        tk.Label(body, text=self.tr("text_title"), bg=PANEL, fg=TEXT, anchor="w",
-                 font=("Segoe UI", 18, "bold")).pack(fill="x")
-        tk.Label(body, text=self.tr("text_intro"), bg=PANEL, fg=MUTED, anchor="w", justify="left",
-                 wraplength=370, font=("Segoe UI", 9)).pack(fill="x", pady=(2, 10))
+        self.unread_texts = 0
+        self.refresh_text_badges()
+        self.clear()
+        self.title(self.tr("text_title"), self.tr("text_intro"))
 
-        shell = tk.Frame(body, bg=SOFT, highlightbackground=BORDER, highlightthickness=1)
-        shell.pack(fill="both", expand=True)
+        # Fixed height: the window is not resizable, so the list must leave room
+        # for the input and the buttons below it.
+        shell = tk.Frame(self.body, bg=SOFT, height=TEXT_LIST_HEIGHT, highlightbackground=BORDER, highlightthickness=1)
+        shell.pack(fill="x", pady=(12, 0))
+        shell.pack_propagate(False)
         self.text_canvas = tk.Canvas(shell, bg=SOFT, bd=0, highlightthickness=0, yscrollincrement=24)
         scrollbar = tk.Scrollbar(shell, orient="vertical", command=self.text_canvas.yview, width=10,
                                  relief="flat", bd=0, highlightthickness=0, troughcolor=SOFT)
@@ -845,24 +870,76 @@ class CamSendWindow:
             text_list_window, width=event.width))
         self.text_canvas.bind("<MouseWheel>", self.scroll_texts)
 
-        self.text_input = tk.Text(body, height=4, wrap="word", bg=SOFT, fg=TEXT, relief="flat", bd=0,
+        self.text_input = tk.Text(self.body, height=3, wrap="word", bg=SOFT, fg=TEXT, relief="flat", bd=0,
                                   highlightbackground=BORDER, highlightcolor=BLUE, highlightthickness=1,
                                   padx=10, pady=8, font=("Segoe UI", 10), undo=True)
-        self.text_input.pack(fill="x", pady=(12, 8))
+        self.text_input.pack(fill="x", pady=(10, 8))
         self.text_input.bind("<Control-Return>", lambda _event: (self.send_text(), "break")[1])
-        tk.Button(body, text=self.tr("text_send"), command=self.send_text, bg=BLUE, activebackground=BLUE_DARK,
+        actions = tk.Frame(self.body, bg=PANEL)
+        actions.pack(fill="x")
+        tk.Button(actions, text=self.tr("back"), command=self.leave_texts, bg="#edf3f8", fg="#385069",
+                  activebackground="#e2ebf3", activeforeground="#385069", relief="flat", bd=0,
+                  padx=12, pady=10, font=("Segoe UI", 10, "bold"), cursor="hand2").pack(side="left", padx=(0, 8))
+        tk.Button(actions, text=self.tr("text_send"), command=self.send_text, bg=BLUE, activebackground=BLUE_DARK,
                   fg="#ffffff", activeforeground="#ffffff", relief="flat", bd=0, padx=12, pady=10,
-                  font=("Segoe UI", 10, "bold"), cursor="hand2").pack(fill="x")
-        self.text_status = tk.Label(body, text="", bg=PANEL, fg=MUTED, anchor="w", font=("Segoe UI", 9))
+                  font=("Segoe UI", 10, "bold"), cursor="hand2").pack(side="left", expand=True, fill="x")
+        self.text_status = tk.Label(self.body, text="", bg=PANEL, fg=MUTED, anchor="w", font=("Segoe UI", 9))
         self.text_status.pack(fill="x", pady=(6, 0))
-        window.protocol("WM_DELETE_WINDOW", self.close_texts)
         self.render_texts()
         self.text_input.focus_set()
 
-    def close_texts(self):
-        if self.text_window is not None and self.text_window.winfo_exists():
-            self.text_window.destroy()
-        self.text_window = None
+    def leave_texts(self):
+        """Return to the view that was open before the text view."""
+        previous = self.view_before_texts
+        if previous == "progress":
+            mode = transfer.session_state.get("mode")
+            heading = self.tr("receiving") if mode == "receive" else self.tr("sending")
+            last_mode, last_subtext = self.last_progress
+            # The phone may have switched direction meanwhile; the old subtext
+            # (save location / file count) only fits the old direction.
+            self.show_progress(heading, last_subtext if mode == last_mode else "")
+        elif previous == "disconnected":
+            self.show_disconnected()
+        elif previous == "start":
+            self.show_start()
+        elif previous == "qr":
+            self.show_qr(False)
+        else:
+            self.show_connected()
+
+    def text_button_label(self, compact=False):
+        if not self.unread_texts:
+            return self.tr("text_title") if compact else self.tr("text_button")
+        if compact:
+            return f"{self.tr('text_title')} ({self.unread_texts})"
+        return f"{self.tr('text_button')}  ·  {self.tr('text_unread').format(count=self.unread_texts)}"
+
+    def text_view_button(self, parent, compact=False):
+        button = tk.Button(parent, command=self.show_texts, relief="flat", bd=0, highlightthickness=0,
+                           cursor="hand2", font=("Segoe UI", 9 if compact else 10, "bold"),
+                           padx=10 if compact else 15, pady=10 if compact else 12)
+        self.text_buttons.append((button, compact))
+        self.style_text_button(button, compact)
+        return button
+
+    def style_text_button(self, button, compact):
+        # Highlight instead of popping up: a text from the phone must not tear the
+        # user out of what they are doing on the PC.
+        # Green, not blue: the main action buttons are already blue.
+        unread = bool(self.unread_texts)
+        button.configure(
+            text=self.text_button_label(compact),
+            bg=GREEN if unread else "#edf3f8", fg="#ffffff" if unread else "#385069",
+            activebackground=GREEN_DARK if unread else "#e2ebf3",
+            activeforeground="#ffffff" if unread else "#385069",
+        )
+
+    def refresh_text_badges(self):
+        suffix = f" – {self.tr('text_unread').format(count=self.unread_texts)}" if self.unread_texts else ""
+        self.root.title(f"CamSend {VERSION}{suffix}")
+        for button, compact in self.text_buttons:
+            if button.winfo_exists():
+                self.style_text_button(button, compact)
 
     def scroll_texts(self, event):
         if event.delta:
@@ -887,11 +964,11 @@ class CamSendWindow:
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
         self.root.update()
-        if self.text_window is not None and self.text_window.winfo_exists():
+        if self.view == "texts":
             self.text_status.configure(text="✓  " + self.tr("text_copied"), fg=GREEN)
 
     def render_texts(self):
-        if self.text_window is None or not self.text_window.winfo_exists():
+        if self.view != "texts":
             return
         with transfer.session_lock:
             messages = [dict(item) for item in transfer.session_state["messages"]]
@@ -938,13 +1015,14 @@ class CamSendWindow:
         self.text_canvas.yview_moveto(1.0)
 
     def check_texts(self, messages):
-        """Open the text window when the phone sent something new."""
+        """Count texts from the phone that arrive while the text view is closed."""
         incoming = [item for item in messages if item["from"] == "phone" and item["id"] not in self.seen_message_ids]
         self.seen_message_ids.update(item["id"] for item in messages)
-        if incoming:
-            self.open_texts()
-            self.text_window.lift()
-        self.render_texts()
+        if self.view == "texts":
+            self.render_texts()
+        elif incoming:
+            self.unread_texts += len(incoming)
+            self.refresh_text_badges()
 
     def drain_shell_files(self):
         while True:
@@ -971,6 +1049,11 @@ class CamSendWindow:
             state["offered_files"] = list(transfer.session_state["offered_files"])
             state["messages"] = [dict(item) for item in transfer.session_state["messages"]]
         self.check_texts(state["messages"])
+        if self.view == "connected":
+            # The phone reports its chosen name only after its page has loaded.
+            device = self.device_text()
+            if self.device_var.get() != device:
+                self.device_var.set(device)
         connected = state["connected"] and now - state["last_seen"] < transfer.HEARTBEAT_TIMEOUT_SECONDS
         if state.get("ended") and self.view not in {"start", "qr"}:
             self.show_start()
@@ -1041,7 +1124,21 @@ class CamSendWindow:
         self.root.after(500, self.poll)
 
     def close(self):
+        with transfer.session_lock:
+            phone_paired = transfer.session_state["paired"] and not transfer.session_state["ended"]
+            transfer.session_state["ended"] = True
+            transfer.session_state["connected"] = False
         transfer.disable_local_handoff()
+        if phone_paired:
+            # Keep the server up a moment after hiding the window: the phone's next
+            # heartbeat then gets "session ended" (410) and says so, instead of only
+            # noticing an unreachable PC.
+            self.root.withdraw()
+            self.root.after(CLOSE_GRACE_MS, self._shutdown)
+        else:
+            self._shutdown()
+
+    def _shutdown(self):
         self.server.shutdown()
         self.root.destroy()
 

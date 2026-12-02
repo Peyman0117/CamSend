@@ -1,0 +1,54 @@
+{# Optional device name shared by waiting.html and phone.html. Browsers never reveal
+   the name the owner gave the phone, so the user can type one; it is kept in this
+   browser's localStorage and reported to the PC on every page load. #}
+<details class="device-name-card">
+  <summary><span>{{ t.device_summary }}</span> <strong id="device-name-current"></strong> <em aria-hidden="true">✎</em></summary>
+  <form class="device-form" id="device-form">
+    <label for="device-name-input">{{ t.device_name_label }}</label>
+    <input id="device-name-input" maxlength="40" autocomplete="off" placeholder="{{ t.device_placeholder }}">
+    <button type="submit" class="secondary">{{ t.device_save }}</button>
+    <p class="hint" id="device-name-status">{{ t.device_hint }}</p>
+  </form>
+</details>
+<script>
+  (() => {
+    const deviceUrl = {{ url_for('report_device', token=token)|tojson }};
+    const savedText = {{ t.device_saved|tojson }};
+    const STORAGE_KEY = 'camsend_device_name';
+    const input = document.querySelector('#device-name-input');
+    const current = document.querySelector('#device-name-current');
+    const status = document.querySelector('#device-name-status');
+    // iPadOS Safari sends a Mac User-Agent; only a touch screen gives it away.
+    const touchMac = navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1;
+
+    // Private mode or blocked storage throws; the name is then simply not remembered.
+    function readName() { try { return localStorage.getItem(STORAGE_KEY) || ''; } catch (_) { return ''; } }
+    function writeName(value) {
+      try { if (value) localStorage.setItem(STORAGE_KEY, value); else localStorage.removeItem(STORAGE_KEY); } catch (_) {}
+    }
+
+    async function report(name) {
+      try {
+        const response = await fetch(deviceUrl, {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({name, touch_mac: touchMac}),
+        });
+        if (!response.ok) return null;
+        const data = await response.json();
+        current.textContent = data.name || data.label || '';
+        return data;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    input.value = readName();
+    report(input.value);
+    document.querySelector('#device-form').addEventListener('submit', async event => {
+      event.preventDefault();
+      const name = input.value.trim().slice(0, 40);
+      writeName(name);
+      if (await report(name)) status.textContent = savedText;
+    });
+  })();
+</script>

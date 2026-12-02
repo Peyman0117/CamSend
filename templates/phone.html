@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body class="phone-page">
+  {% include "_connection_watch.html" %}
   <main class="app-shell phone-shell">
     <header class="app-header">
       <div class="brand-mark">
@@ -52,6 +53,7 @@
       <ul id="history" class="files"><li class="hint">{{ t.waiting }}</li></ul>
     </section>
     <button id="end-session" class="secondary end-session" type="button">{{ t.end }}</button>
+    {% include "_device_name.html" %}
     <footer class="security-line"><span>✓</span> {{ t.local_connection }}</footer>
   </main>
   <script>
@@ -100,10 +102,13 @@
     const heartbeat = async () => {
       try {
         const response = await fetch(`/api/heartbeat/${token}`, {method:'POST'});
-        if (response.status === 410) showEnded();
-      } catch (_) {}
+        if (response.status === 410) { camsendConnection.stop(); showEnded(); return; }
+        camsendConnection.report(response.status);
+      } catch (_) {
+        camsendConnection.report(0);
+      }
     };
-    heartbeat(); setInterval(() => { if (!clientEnded) heartbeat(); }, 1500);
+    heartbeat(); setInterval(() => { if (!clientEnded && !camsendConnection.stopped) heartbeat(); }, 1500);
 
     // Select by class: the page also contains the text form from _text_card.html.
     const form = document.querySelector('form.upload-form');
@@ -171,7 +176,7 @@
     }));
 
     async function updateHistory() {
-      if (clientEnded) return;
+      if (clientEnded || camsendConnection.stopped) return;
       try {
         const state = await (await fetch(`/api/session/${token}`, {cache:'no-store'})).json();
         if (state.ended) { showEnded(); return; }
